@@ -16,8 +16,6 @@
 
 package com.nvidia.spark.rapids.jni;
 
-import java.io.IOException;
-
 import ai.rapids.cudf.Cuda;
 import ai.rapids.cudf.DeviceMemoryBuffer;
 import ai.rapids.cudf.HostMemoryBuffer;
@@ -33,11 +31,7 @@ import ai.rapids.cudf.NativeDepsLoader;
 public final class NativeFileSource implements AutoCloseable {
   static {
     NativeDepsLoader.loadNativeDeps();
-    try {
-      NativeDepsLoader.loadNativeDeps(new String[]{"abprime_fileio"});
-    } catch (IOException e) {
-      throw new ExceptionInInitializerError(e);
-    }
+    System.load(System.getProperty("rapids.diagnostic.nativeRangeLibrary"));
   }
 
   /**

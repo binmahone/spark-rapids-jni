@@ -25,6 +25,17 @@
 
 #include <bit>
 #include <cstddef>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include "range_window.hpp"
+#include "host_range_inputs.hpp"
+#include <kvikio/threadpool_wrapper.hpp>
+#include <kvikio/host_read_ranges.hpp>
+#include <kvikio/defaults.hpp>
+#include <kvikio/detail/posix_io.hpp>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstdint>
 #include <exception>
 #include <future>
@@ -35,9 +46,51 @@
 
 namespace {
 
+std::atomic<uint64_t> read_calls{0}, bounded_calls{0}, limited_calls{0};
+std::atomic<uint64_t> read_ranges_count{0}, read_bytes{0}, max_ranges{0};
+std::atomic<uint64_t> peak_outstanding{0}, read_wall_ns{0}, read_failures{0}, max_range_bytes{0};
+
+void update_max(std::atomic<uint64_t>& value, uint64_t candidate)
+{
+  auto current = value.load(std::memory_order_relaxed);
+  while (current < candidate &&
+         !value.compare_exchange_weak(current, candidate, std::memory_order_relaxed)) {}
+}
+
+std::size_t configured_window()
+{
+  static std::size_t const value = [] {
+    auto const* text = std::getenv("RAPIDS_DIAGNOSTIC_NATIVE_RANGE_WINDOW");
+    if (text == nullptr || std::string(text) == "0") return std::size_t{0};
+    if (std::string(text) == "4") return std::size_t{4};
+    throw std::invalid_argument("RAPIDS_DIAGNOSTIC_NATIVE_RANGE_WINDOW must be 0 or 4");
+  }();
+  return value;
+}
+
+std::atomic<uint64_t> pool_work_items{0};
+int reader_mode()
+{
+  static int const mode = [] {
+    auto const* text = std::getenv("RAPIDS_DIAGNOSTIC_NATIVE_READER_MODE");
+    std::string const value = text == nullptr ? "datasource" : text;
+    if (value == "datasource") return 0;
+    if (value == "direct-per-range") return 1;
+    if (value == "strided-four") return 2;
+    if (value == "host-range-api") return 3;
+    throw std::invalid_argument("Unknown diagnostic native reader mode");
+  }();
+  return mode;
+}
+
+struct NativeSource {
+  std::unique_ptr<cudf::io::datasource> source;
+  std::unique_ptr<kvikio::FileHandle> host_file;
+};
+
 cudf::io::datasource* as_source(jlong j_handle)
 {
-  return std::bit_cast<cudf::io::datasource*>(j_handle);
+  return std::bit_cast<NativeSource*>(j_handle)->source.get();
 }
 
 /**
@@ -51,7 +104,7 @@ void read_ranges(JNIEnv* env,
                  jlongArray j_file_offsets,
                  jlongArray j_lengths,
                  jlongArray j_dst_addresses,
-                 ReadAsync read_async)
+                 ReadAsync read_async, kvikio::FileHandle* host_file = nullptr)
 {
   // Views of the Java arrays; the Java side has already checked each range fits the destination.
   cudf::jni::native_jlongArray const file_offsets(env, j_file_offsets);
@@ -62,54 +115,107 @@ void read_ranges(JNIEnv* env,
 
   // Validate every range before starting any read, so a bad range fails the call without writing
   // to the destination. The length check is written as a subtraction so it cannot overflow.
+  auto const inputs = range_diagnostic::snapshot_range_inputs(file_offsets, lengths, dst_addresses);
   auto const file_size = source.size();
   for (int i = 0; i < lengths.size(); ++i) {
-    CUDF_EXPECTS(file_offsets[i] >= 0 && lengths[i] >= 0 &&
-                   static_cast<std::size_t>(file_offsets[i]) <= file_size &&
-                   static_cast<std::size_t>(lengths[i]) <=
-                     file_size - static_cast<std::size_t>(file_offsets[i]),
+    CUDF_EXPECTS(inputs.offsets[i] >= 0 && inputs.lengths[i] >= 0 &&
+                   static_cast<std::size_t>(inputs.offsets[i]) <= file_size &&
+                   static_cast<std::size_t>(inputs.lengths[i]) <=
+                     file_size - static_cast<std::size_t>(inputs.offsets[i]),
                  "read range is outside the file");
   }
 
-  // Each started read and the length it should return.
-  std::vector<std::pair<std::future<std::size_t>, std::size_t>> reads;
-  reads.reserve(lengths.size());
-  // The first failure, from starting a read or from one that was started.
-  std::exception_ptr error;
-
-  // Start all the reads so KvikIO runs them concurrently. If starting one throws, stop starting
-  // more, but fall through to wait for those already running.
+  std::vector<std::size_t> requested;
+  requested.reserve(lengths.size());
+  std::size_t count = 0;
+  for (int i = 0; i < lengths.size(); ++i) {
+    requested.push_back(static_cast<std::size_t>(inputs.lengths[i]));
+    if (inputs.lengths[i] > 0) ++count;
+    update_max(max_range_bytes, requested.back());
+  }
+  auto const window = configured_window();
+  ++read_calls;
+  if (window != 0) ++bounded_calls;
+  if (window != 0 && count > window) ++limited_calls;
+  update_max(max_ranges, count);
+  range_diagnostic::WindowStats stats;
+  auto const start = std::chrono::steady_clock::now();
+  auto record = [&] {
+    read_ranges_count.fetch_add(count, std::memory_order_relaxed);
+    pool_work_items.fetch_add(stats.submitted, std::memory_order_relaxed);
+    read_bytes.fetch_add(stats.bytes, std::memory_order_relaxed);
+    update_max(peak_outstanding, stats.peak_outstanding);
+    read_wall_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
+  };
   try {
-    for (int i = 0; i < lengths.size(); ++i) {
-      if (lengths[i] == 0) { continue; }
-      auto const length = static_cast<std::size_t>(lengths[i]);
-      reads.emplace_back(read_async(static_cast<std::size_t>(file_offsets[i]),
-                                    length,
-                                    std::bit_cast<uint8_t*>(dst_addresses[i])),
-                         length);
-    }
-  } catch (...) {
-    error = std::current_exception();
-  }
-
-  // Wait for every started read, even after a failure: returning early would let the caller free
-  // the destination while reads are still writing to it. Keep only the first failure.
-  for (auto& [read, length] : reads) {
-    try {
-      // The ranges were checked against the file size, so fewer bytes means the read failed.
-      if (read.get() != length && !error) {
-        error = std::make_exception_ptr(cudf::logic_error("short read"));
+    auto mode = reader_mode();
+    if (mode == 0) {
+      range_diagnostic::read_windowed(requested, [&](std::size_t i) {
+        return read_async(static_cast<std::size_t>(inputs.offsets[i]), requested[i],
+                          std::bit_cast<uint8_t*>(inputs.destinations[i]));
+      }, window, stats);
+    } else {
+      CUDF_EXPECTS(host_file != nullptr, "Host range modes require a host file");
+      auto& pool = kvikio::defaults::thread_pool();
+      CUDF_EXPECTS(pool.get_thread_count() == kvikio::defaults::thread_pool_nthreads(),
+                   "KvikIO pool/header thread count mismatch");
+      auto read_one = [&](std::size_t i) {
+        return kvikio::detail::posix_host_read<kvikio::detail::PartialIO::YES>(
+          host_file->fd(false), std::bit_cast<void*>(inputs.destinations[i]), requested[i],
+          static_cast<std::size_t>(inputs.offsets[i]), -1);
+      };
+      if (mode == 3) {
+        std::vector<kvikio::HostReadRange> batch;
+        batch.reserve(requested.size());
+        for (std::size_t i = 0; i < requested.size(); ++i) {
+          batch.push_back({std::bit_cast<void*>(inputs.destinations[i]), requested[i],
+                           static_cast<std::size_t>(inputs.offsets[i])});
+        }
+        auto const result = kvikio::read_host_ranges(*host_file, batch, 4, pool);
+        stats.submitted = result.submitted_tasks;
+        stats.peak_outstanding = result.submitted_tasks;
+        stats.bytes = result.bytes_read;
+      } else if (mode == 1) {
+        range_diagnostic::read_windowed(requested, [&](std::size_t i) {
+          return pool.submit_task([&, i] { return read_one(i); });
+        }, 0, stats);
+      } else {
+        range_diagnostic::read_strided(requested, [&](auto work) {
+          return pool.submit_task(std::move(work));
+        }, read_one, 4, stats);
       }
-    } catch (...) {
-      if (!error) { error = std::current_exception(); }
     }
+    record();
+  } catch (...) {
+    ++read_failures;
+    record();
+    throw;
   }
-  if (error) { std::rethrow_exception(error); }
 }
 
 }  // namespace
 
 extern "C" {
+
+JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_benchmark_NativeRangeMetrics_snapshotNative(JNIEnv* env, jclass)
+{
+  JNI_TRY
+  {
+    jlong const values[] = {static_cast<jlong>(configured_window()),
+      static_cast<jlong>(read_calls.load()), static_cast<jlong>(bounded_calls.load()),
+      static_cast<jlong>(limited_calls.load()), static_cast<jlong>(read_ranges_count.load()),
+      static_cast<jlong>(read_bytes.load()), static_cast<jlong>(max_ranges.load()),
+      static_cast<jlong>(peak_outstanding.load()), static_cast<jlong>(read_wall_ns.load()),
+      static_cast<jlong>(read_failures.load()), static_cast<jlong>(max_range_bytes.load()),
+      static_cast<jlong>(reader_mode()), static_cast<jlong>(pool_work_items.load())};
+    jlongArray result = env->NewLongArray(13);
+    if (result != nullptr) env->SetLongArrayRegion(result, 0, 13, values);
+    return result;
+  }
+  JNI_CATCH(env, nullptr);
+}
 
 JNIEXPORT void JNICALL Java_com_nvidia_spark_rapids_jni_NativeFileSource_setUpKvikioNative(
   JNIEnv* env, jclass, jint j_mode, jint j_num_threads)
@@ -132,7 +238,11 @@ JNIEXPORT jlong JNICALL Java_com_nvidia_spark_rapids_jni_NativeFileSource_openNa
   {
     cudf::jni::auto_set_device(env);
     cudf::jni::native_jstring path(env, j_path);
-    return std::bit_cast<jlong>(cudf::io::datasource::create(std::string{path.get()}).release());
+    auto owned = std::make_unique<NativeSource>();
+    owned->source = cudf::io::datasource::create(std::string{path.get()});
+    owned->host_file = std::make_unique<kvikio::FileHandle>(
+      std::string{path.get()}, "r", kvikio::FileHandle::m644, kvikio::CompatMode::ON);
+    return std::bit_cast<jlong>(owned.release());
   }
   JNI_CATCH(env, 0);
 }
@@ -181,7 +291,7 @@ Java_com_nvidia_spark_rapids_jni_NativeFileSource_readToHost(JNIEnv* env,
                 j_dst_addresses,
                 [source](std::size_t file_offset, std::size_t length, uint8_t* dst) {
                   return source->host_read_async(file_offset, length, dst);
-                });
+                }, std::bit_cast<NativeSource*>(j_handle)->host_file.get());
   }
   JNI_CATCH(env, );
 }
@@ -221,7 +331,7 @@ JNIEXPORT void JNICALL Java_com_nvidia_spark_rapids_jni_NativeFileSource_close(J
                                                                                jclass,
                                                                                jlong j_handle)
 {
-  JNI_TRY { cudf::jni::safe_delete<cudf::io::datasource>(j_handle); }
+  JNI_TRY { cudf::jni::safe_delete<NativeSource>(j_handle); }
   JNI_CATCH(env, );
 }
 }  // extern "C"
