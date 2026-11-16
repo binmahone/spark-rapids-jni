@@ -203,15 +203,18 @@ Java_com_nvidia_spark_rapids_benchmark_NativeRangeMetrics_snapshotNative(JNIEnv*
 {
   JNI_TRY
   {
+    auto const api_counts = kvikio::host_read_batch_counters();
     jlong const values[] = {static_cast<jlong>(configured_window()),
       static_cast<jlong>(read_calls.load()), static_cast<jlong>(bounded_calls.load()),
       static_cast<jlong>(limited_calls.load()), static_cast<jlong>(read_ranges_count.load()),
       static_cast<jlong>(read_bytes.load()), static_cast<jlong>(max_ranges.load()),
       static_cast<jlong>(peak_outstanding.load()), static_cast<jlong>(read_wall_ns.load()),
       static_cast<jlong>(read_failures.load()), static_cast<jlong>(max_range_bytes.load()),
-      static_cast<jlong>(reader_mode()), static_cast<jlong>(pool_work_items.load())};
-    jlongArray result = env->NewLongArray(13);
-    if (result != nullptr) env->SetLongArrayRegion(result, 0, 13, values);
+      static_cast<jlong>(reader_mode()), static_cast<jlong>(pool_work_items.load()),
+      static_cast<jlong>(api_counts.calls), static_cast<jlong>(api_counts.completed),
+      static_cast<jlong>(api_counts.submitted_tasks), static_cast<jlong>(api_counts.completed_bytes)};
+    jlongArray result = env->NewLongArray(17);
+    if (result != nullptr) env->SetLongArrayRegion(result, 0, 17, values);
     return result;
   }
   JNI_CATCH(env, nullptr);
