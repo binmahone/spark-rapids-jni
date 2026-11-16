@@ -23,10 +23,10 @@ import ai.rapids.cudf.MemoryBuffer;
 import ai.rapids.cudf.NativeDepsLoader;
 
 /**
- * A local file opened through libcudf's datasource, which reads it with KvikIO: with cuFile when
- * KvikIO opened the file in GDS mode, else through host memory. cuFile reads directly to the device
- * with GPUDirect Storage unless it falls back to its own compatibility mode, which stages through
- * host memory and is not reported through this class.
+ * A native file reader for host-range batching experiments. A libcudf datasource supplies file
+ * metadata and the baseline read path. A separate KvikIO file handle supplies buffered host reads
+ * for the batched path and its matched controls. Device entrypoints are retained for datasource
+ * controls; only buffered host reads are qualified by the host-range experiment.
  */
 public final class NativeFileSource implements AutoCloseable {
   static {
