@@ -31,6 +31,11 @@ import ai.rapids.cudf.NativeDepsLoader;
 public final class NativeFileSource implements AutoCloseable {
   static {
     NativeDepsLoader.loadNativeDeps();
+    try {
+      NativeDepsLoader.loadNativeDeps(new String[]{"abprime_fileio"});
+    } catch (java.io.IOException e) {
+      throw new ExceptionInInitializerError(e);
+    }
   }
 
   /**
